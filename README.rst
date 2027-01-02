@@ -941,9 +941,13 @@ so a function that a changed function newly calls gets its tests.
 Adding or removing a ``# pragma: no mutate`` renumbers the mutants after it in
 the same function, so mutmut re-tests those too.
 
-Mutmut hashes every Python source file to find those that changed, so an edit
-is also found if a tool set the old modification time of the file again. In a
-project where reading all source files is slow, for example on a network drive,
+Mutmut hashes Python source files and data files copied from source paths
+into the mutants directory. This also detects edits that preserve or move
+back the modification time. If an earlier version tested an old copy of a
+data file, move the existing ``mutants_dir`` (by default ``mutants/``) aside
+once and run ``mutmut run`` again to rebuild the cached results.
+
+In a project where reading all source files is slow, for example on a network drive,
 this option makes mutmut read only the files whose status change time
 (``ctime``), modification time, size or inode changed:
 
