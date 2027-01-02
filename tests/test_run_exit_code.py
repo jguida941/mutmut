@@ -50,7 +50,7 @@ def test_run_exit_code_covers_every_status():
 def test_run_exits_with_the_code_only_with_exit_code_flag(monkeypatch, code):
     calls = []
 
-    def fake_run(mutant_names, max_children):
+    def fake_run(mutant_names, max_children, baseline, update_baseline):
         calls.append((tuple(mutant_names), max_children))
         return code
 

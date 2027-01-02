@@ -12,7 +12,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import unicodedata
 import warnings
+from collections import Counter
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -40,6 +42,12 @@ from typing import Any
 import click
 import libcst as cst
 
+from mutmut.baseline import FunctionChange
+from mutmut.baseline import find_new_survivors
+from mutmut.baseline import load_baseline
+from mutmut.baseline import prepare_baseline_update
+from mutmut.baseline import read_function_changes
+from mutmut.baseline import save_baseline
 from mutmut.code_coverage import gather_coverage
 from mutmut.code_coverage import get_covered_lines_for_file
 from mutmut.code_coverage import get_excluded_lines_for_file
@@ -57,6 +65,7 @@ from mutmut.mutation.diff_apply import get_diffs_for_mutants
 from mutmut.mutation.file_mutation import FailedTypeCheckMutant
 from mutmut.mutation.file_mutation import MutatedFile
 from mutmut.mutation.file_mutation import compute_function_hashes
+from mutmut.mutation.file_mutation import compute_mutant_hashes
 from mutmut.mutation.file_mutation import filter_mutants_with_type_checker
 from mutmut.mutation.file_mutation import mutate_file_contents
 from mutmut.mutation.source_index import SourceIndex
@@ -369,7 +378,7 @@ def create_mutants_for_file(filename: Path, output_path: Path, *, check_up_to_da
     # validate no syntax errors of mutants
     with open(output_path, encoding="utf-8") as f:
         try:
-            ast.parse(f.read())
+            mutated_module = ast.parse(f.read())
         except (IndentationError, SyntaxError) as e:
             invalid_syntax_error = InvalidGeneratedSyntaxException(output_path)
             invalid_syntax_error.__cause__ = e
@@ -381,17 +390,26 @@ def create_mutants_for_file(filename: Path, output_path: Path, *, check_up_to_da
     data.load()
     old_hashes = data.hash_by_function_name
     changed = {f for f, h in hash_by_function_name.items() if old_hashes.get(f) != h}
+    mutant_hashes = compute_mutant_hashes(mutated_module)
+    hash_by_key = {
+        # Python normalizes identifiers, e.g. the micro sign to the Greek letter.
+        get_mutant_name(filename, name): mutant_hashes[unicodedata.normalize("NFKC", name)]
+        for name in mutated_file.mutant_names
+    }
 
     merged: dict[str, int | None] = {}
     for name in mutated_file.mutant_names:
         key = get_mutant_name(filename, name)
         func = mangled_name_from_mutant_name(key).rpartition(".")[2]
-        if func not in hash_by_function_name or func in changed:
+        # A new pragma, newly covered lines or another version of mutmut can give this name to another mutant.
+        is_same_mutant = data.hash_by_key.get(key, hash_by_key[key]) == hash_by_key[key]
+        if func not in hash_by_function_name or func in changed or not is_same_mutant:
             merged[key] = None
         else:
             merged[key] = data.exit_code_by_key.get(key)
     data.exit_code_by_key = merged
     data.hash_by_function_name = dict(hash_by_function_name)
+    data.hash_by_key = hash_by_key
     data.source_span_by_key = {
         get_mutant_name(filename, name): span for name, span in mutated_file.source_span_by_mutant_name.items()
     }
@@ -684,6 +702,7 @@ _DEFAULT_INVALIDATION_EXCLUDE = (
     ".gitattributes",
     ".editorconfig",
     ".pre-commit-config.yaml",
+    "*mutmut-baseline.json",
     "docs/*",
     "doc/*",
 )
@@ -1109,7 +1128,7 @@ def _mutant_filters_changed() -> bool:
     return "mutant_generation" in _changed_config_groups(load_config_fingerprint())
 
 
-def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, object]) -> bool:
+def _apply_config_change_invalidation() -> bool:
     """Reset only the cached verdicts a config / dependency change could have invalidated.
 
     Returns True if a full stats recollection is required (a global pytest config change
@@ -1147,12 +1166,6 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
     if "timeout" in changed_groups:
         reset += _reset_mutant_results(lambda key, exit_code: status_by_exit_code[exit_code] == "timeout")
 
-    # The type-check pre-filter runs fresh every run; only verdicts whose type-check
-    # status flips are stale -> reset the symmetric difference of old (==37) and new.
-    if "type_check" in changed_groups:
-        caught = set(mutants_caught_by_type_checker)
-        reset += _reset_mutant_results(lambda key, exit_code: (exit_code == 37) != (key in caught))
-
     if reset:
         print(f"    Re-testing {reset} mutant(s) because the mutmut config changed")
 
@@ -1162,7 +1175,6 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
 def collect_or_load_stats(
     runner: MutantRunner,
     *,
-    mutants_caught_by_type_checker: dict[str, Any] | None = None,
     apply_config_invalidation: bool = False,
     invalidate_stale_callers: bool = True,
 ) -> None:
@@ -1182,7 +1194,7 @@ def collect_or_load_stats(
 
     force_full = False
     if did_load and apply_config_invalidation:
-        force_full = _apply_config_change_invalidation(mutants_caught_by_type_checker or {})
+        force_full = _apply_config_change_invalidation()
 
     full_run = not did_load or force_full
     if full_run:
@@ -1429,8 +1441,43 @@ def badge(input_path: Path | None, output: Path, label: str) -> None:
     print(f"Saved mutation badge to {output}")
 
 
+def _result_without_worker(name: str, tests: set[str], rejected: bool) -> int | None:
+    """No tests takes precedence over a type error. Import-only mutants can still run the suite."""
+    if tests:
+        return 37 if rejected else None
+    if not rejected and mangled_name_from_mutant_name(name) in state().import_time_functions:
+        return None
+    return 33
+
+
+def _reconcile_type_check_results(data: SourceFileMutationData, rejected: dict[str, FailedTypeCheckMutant]) -> None:
+    """Check the current decisions, not the command line: even a stub edit can change them."""
+    errors: dict[str, str | None] = {}
+    dirty = False
+    for name, result in data.exit_code_by_key.items():
+        if result not in (None, 33, 37) and name not in rejected:
+            continue
+        if result is not None:
+            tests = get_tests_to_run_for_mutant(data, name)
+            if result != _result_without_worker(name, tests, name in rejected):
+                data.exit_code_by_key[name] = None
+                dirty = True
+            elif result == 37:
+                errors[name] = rejected[name].error.error_description
+
+        # A pending or filtered mutant has no worker result to report.
+        if data.durations_by_key.pop(name, None) is not None:
+            dirty = True
+        if data.first_failing_test_by_key.pop(name, None) is not None:
+            dirty = True
+
+    if dirty or errors != data.type_check_error_by_key:
+        data.type_check_error_by_key = errors
+        data.save()
+
+
 def collect_source_file_mutation_data(
-    *, mutant_names: tuple[str, ...] | list[str]
+    *, mutant_names: tuple[str, ...] | list[str], rejected: dict[str, FailedTypeCheckMutant] | None = None
 ) -> tuple[
     list[tuple[SourceFileMutationData, str, int | None]],
     dict[str, SourceFileMutationData],
@@ -1441,6 +1488,8 @@ def collect_source_file_mutation_data(
         assert str(path) not in source_file_mutation_data_by_path
         m = SourceFileMutationData(path=path)
         m.load()
+        if rejected is not None:
+            _reconcile_type_check_results(m, rejected)
         source_file_mutation_data_by_path[str(path)] = m
 
     mutants = [
@@ -1617,10 +1666,28 @@ elif "mutmut.__main__" not in sys.modules:
     "8 if one is suspicious, 16 if one segfaulted, 32 if one made pytest itself fail, OR-ed together. "
     "1 means mutmut failed or was stopped.",
 )
+@click.option(
+    "--baseline",
+    # click would exit with 2 for a file that it can't read, which is "a mutant survived" for --exit-code
+    type=click.Path(readable=False, path_type=Path),
+    help="List the mutants that survived or have no tests, except the ones in this file. --exit-code ignores those.",
+)
+@click.option(
+    "--update-baseline", is_flag=True, default=False, help="Write the survivors of this run to the --baseline file."
+)
 @click.argument("mutant_names", required=False, nargs=-1)
-def run(mutant_names: tuple[str, ...] | list[str], *, max_children: int | None, exit_code: bool) -> None:
+def run(
+    mutant_names: tuple[str, ...] | list[str],
+    *,
+    max_children: int | None,
+    exit_code: bool,
+    baseline: Path | None,
+    update_baseline: bool,
+) -> None:
     assert isinstance(mutant_names, (tuple, list)), mutant_names
-    code = _run(mutant_names, max_children)
+    if update_baseline and (baseline is None or mutant_names):
+        raise click.ClickException("--update-baseline needs a --baseline file and a run of all mutants")
+    code = _run(mutant_names, max_children, baseline, update_baseline)
     if exit_code:
         sys.exit(code)
 
@@ -1641,9 +1708,8 @@ def prepare(*, max_children: int | None, no_stats: bool) -> None:
     if max_children is None:
         max_children = os.cpu_count() or 4
     _generate_mutants(max_children)
-    if not no_stats:
-        _type_check_and_collect_stats(max_children)
-    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=[])
+    rejected = None if no_stats else _type_check_and_collect_stats(max_children)[1]
+    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=[], rejected=rejected)
     if not no_stats:
         _check_test_to_mutant_associations(source_file_mutation_data_by_path)
     not_checked = sum(result is None for _, _, result in mutants)
@@ -1788,18 +1854,26 @@ def _type_check_and_collect_stats(max_children: int) -> tuple[MutantRunner, dict
 
     # TODO: run these steps only if we have mutants to test
 
-    collect_or_load_stats(
-        runner,
-        mutants_caught_by_type_checker=mutants_caught_by_type_checker,
-        apply_config_invalidation=True,
-    )
+    collect_or_load_stats(runner, apply_config_invalidation=True)
 
     return runner, mutants_caught_by_type_checker, _update_import_time_functions()
 
 
 # separate function, so we can call it directly from the tests
-def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> int:
+def _run(
+    mutant_names: tuple[str, ...] | list[str],
+    max_children: int | None,
+    baseline: Path | None = None,
+    update_baseline: bool = False,
+) -> int:
     """Run mutation testing, and return the exit code of ``mutmut run --exit-code``."""
+    # Before the run, so a broken file does not cost a whole run
+    known_survivors: Counter[FunctionChange] = Counter()
+    if baseline is not None and update_baseline:
+        prepare_baseline_update(baseline)
+    elif baseline is not None:
+        known_survivors = load_baseline(baseline)
+
     # TODO: run no-ops once in a while to detect if we get false negatives
     # TODO: we should be able to get information on which tests killed mutants, which means we can get a list of tests and how many mutants each test kills. Those that kill zero mutants are redundant!
     if max_children is None:
@@ -1808,7 +1882,9 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     _generate_mutants(max_children)
     runner, mutants_caught_by_type_checker, collection_seconds = _type_check_and_collect_stats(max_children)
 
-    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=mutant_names)
+    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(
+        mutant_names=mutant_names, rejected=mutants_caught_by_type_checker
+    )
 
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
 
@@ -1936,21 +2012,19 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
             if forget_killers:
                 killers_file(mutant_name).unlink(missing_ok=True)
 
-            if not tests and runs_at_import(mutant_name):
-                mutation_data_by_mutant_name[mutant_name] = mutation_data
-                import_time_mutants.append(mutant_name)
+            failure = mutants_caught_by_type_checker.get(mutant_name)
+            skipped = _result_without_worker(mutant_name, tests, failure is not None)
+            if skipped is not None:
+                mutation_data.exit_code_by_key[mutant_name] = skipped
+                if skipped == 37:
+                    assert failure is not None
+                    mutation_data.type_check_error_by_key[mutant_name] = failure.error.error_description
+                mutation_data.save()
                 continue
 
             if not tests:
-                mutation_data.exit_code_by_key[mutant_name] = 33
-                mutation_data.save()
-                continue
-
-            failed_type_check_mutant = mutants_caught_by_type_checker.get(mutant_name)
-            if failed_type_check_mutant:
-                mutation_data.exit_code_by_key[mutant_name] = 37
-                mutation_data.type_check_error_by_key[mutant_name] = failed_type_check_mutant.error.error_description
-                mutation_data.save()
+                mutation_data_by_mutant_name[mutant_name] = mutation_data
+                import_time_mutants.append(mutant_name)
                 continue
 
             # Block for a free worker slot before submitting more work.
@@ -2009,6 +2083,33 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
             print(emoji_by_status.get(status_by_exit_code[exit_code], "?"), mutant_name)
 
         print()
+
+    if update_baseline and interrupted:
+        print(f"{baseline} was not updated, because the run was stopped")
+    elif baseline is not None:
+        # Of all mutants and in the order of the file, not only of the named ones: when several mutants of a function
+        # have the same change and one is known, every run must call the same one known.
+        survivors = read_function_changes(
+            (m.path, mutant_name)
+            for m in source_file_mutation_data_by_path.values()
+            for mutant_name, exit_code in m.exit_code_by_key.items()
+            if status_by_exit_code[exit_code] in ("survived", "no tests")
+        )
+        new_survivors: list[str] = []
+        if update_baseline:
+            save_baseline(baseline, survivors.values())
+            print(f"Saved {len(survivors)} survivor(s) to {baseline}")
+        else:
+            new_survivors = [
+                mutant_name
+                for mutant_name in find_new_survivors(survivors, known_survivors)
+                if mutant_name in exit_code_by_key
+            ]
+            print(f"{len(new_survivors)} new survivor(s)")
+            for mutant_name in new_survivors:
+                print(f"    {mutant_name}: {status_by_exit_code[exit_code_by_key[mutant_name]]}")
+        for mutant_name in survivors.keys() - set(new_survivors):
+            exit_code_by_key.pop(mutant_name, None)
 
     return run_exit_code(exit_code_by_key.values(), interrupted=interrupted)
 
