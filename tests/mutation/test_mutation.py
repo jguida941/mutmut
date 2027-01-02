@@ -3360,7 +3360,7 @@ def test_file_restored_after_the_full_run_resets_the_results_with_rerun(tmp_path
 
     (tmp_path / "config.yaml").write_text("committed")
 
-    assert _apply_config_change_invalidation({}) is True
+    assert _apply_config_change_invalidation() is True
     assert _load_results() == {"mymod.x_foo__mutmut_1": None}
     reset_state()
 
