@@ -88,6 +88,37 @@ def hashed(monkeypatch):
 
 
 @pytest.mark.usefixtures("project")
+def test_rerun_uses_changed_data_even_with_the_old_mtime(monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    SOURCE.write_text("def answer():\n    return 10\n")
+    data = Path("src/limit.txt")
+    data.write_text("10")
+    Path("tests").mkdir()
+    Path("tests/test_watched_limit_rerun.py").write_text(
+        "from pathlib import Path\nfrom mymod import answer\n\n"
+        "def test_answer():\n    assert answer() <= int(Path('src/limit.txt').read_text())\n"
+    )
+    Path("pyproject.toml").write_text(
+        f'[tool.mutmut]\nsource_paths = ["src"]\nprocess_isolation = "{"spawn" if sys.platform == "win32" else "fork"}"\n'
+        'use_git_change_detection = false\ncache_invalidation_files = ["src/limit.txt"]\non_dependency_change = "rerun"\n'
+    )
+    assert _run([], max_children=1) == 0
+    result = SourceFileMutationData(path=SOURCE)
+    assert result.load()
+    assert result.exit_code_by_key == {"mymod.x_answer__mutmut_1": 1}  # killed
+
+    mtime = data.stat().st_mtime_ns
+    data.write_text("11")
+    os.utime(data, ns=(mtime, mtime))
+    reset_state()
+    reset_config()
+    assert _run([], max_children=1) == 2
+    # The run also returns 2 when no tests reached the mutant.
+    assert result.load()
+    assert result.exit_code_by_key == {"mymod.x_answer__mutmut_1": 0}  # survived
+
+
+@pytest.mark.usefixtures("project")
 def test_unchanged_config_keeps_the_mutants():
     assert _generate() == (MutantGenerationStats(mutated=1), 3)
     assert _generate() == (MutantGenerationStats(unmodified=1), 3)
@@ -931,7 +962,7 @@ def test_print_time_estimates_under_new_config_does_not_reuse_stale_mutants(tmp_
     data_a.exit_code_by_key = dict.fromkeys(data_a.exit_code_by_key, 1)
     data_a.save()
 
-    # Simulate `mutmut print-time-estimates` under config B rewriting mutmut-stats.json without regenerating mutants.
+    # Simulate a cache saved by an older `print-time-estimates` under B without regenerating mutants.
     (first_checkout / "pyproject.toml").write_text(f'[tool.mutmut]\nsource_paths = ["src"]\n{config_b}\n')
     reset_config()
     reset_state()
@@ -1081,7 +1112,7 @@ def test_mismatched_fp_interrupted_after_copy_src_dir_does_not_inherit_stale_ver
     data_a.exit_code_by_key = dict(zip(keys_a, [1, 0, 0], strict=True))
     data_a.save()
 
-    # Switch to config B and simulate `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
+    # Simulate an older `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
     Path("pyproject.toml").write_text(f'[tool.mutmut]\nsource_paths = ["src"]\n{config_b}\n')
     reset_config()
     reset_state()
@@ -1164,7 +1195,7 @@ def test_mismatched_fp_meta_permission_error_on_copy_src_dir_does_not_inherit_st
     data_a.exit_code_by_key = dict(zip(keys_a, [1, 0, 0], strict=True))
     data_a.save()
 
-    # Switch to config B and simulate `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
+    # Simulate an older `print-time-estimates` rewriting mutmut-stats.json to B's fingerprint.
     Path("pyproject.toml").write_text(f'[tool.mutmut]\nsource_paths = ["src"]\n{config_b}\n')
     reset_config()
     reset_state()

@@ -170,6 +170,38 @@ covers the mutants of the run: all of them, or the ones you name, like
 a run with nothing left to test gives the same code as the run before.
 
 
+Baseline of known survivors
+---------------------------
+
+Some mutants survive for good, e.g. because they behave like the original code.
+To see only the new ones, save the survivors in a file and commit it:
+
+.. code-block:: console
+
+    mutmut run --baseline mutmut-baseline.json --update-baseline
+
+After that, this lists only the survivors that are not in the file, and
+`--exit-code` ignores the ones that are:
+
+.. code-block:: console
+
+    mutmut run --baseline mutmut-baseline.json --exit-code
+
+Mutants that are not reached by any test count as survivors here, as they do
+for the exit code. Timeouts and the other results still count in the exit code
+as well. The file holds the function and the changed lines of each survivor,
+not its name, so an edit elsewhere in the function doesn't make it new again.
+
+mutmut can't tell equal lines of one function apart: if a known survivor is
+gone, a new one on an equal line counts as known. When you have killed some of
+them, run with `--update-baseline` again, so that they count as new if they
+come back.
+
+mutmut treats a changed non-Python file as a change that may affect your tests,
+except if its name ends in `mutmut-baseline.json`. If you name the file
+differently, add it to `cache_invalidation_exclude`.
+
+
 Configuration
 -------------
 
@@ -271,6 +303,32 @@ delete ``mutants/mutmut-stats.json`` to collect the stats again.
 Mutmut then tests every mutant again: the file also holds what the results were made with, so without it mutmut cannot tell which of them are still right.
 Mutants in default argument values always get every test that calls the function. On
 older Pythons, mutants get every test that calls their function.
+
+
+Run only the tests of the mutated module
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A mutant also counts as killed if a test of another module fails. To find out
+what the tests of each module miss, run only these tests for its mutants, with
+a hook in ``tests/conftest.py``. For instance, if ``test_price.py`` has the
+tests of ``price.py``:
+
+.. code-block:: python
+
+    import os
+
+
+    def pytest_collection_modifyitems(items):
+        # MUTANT_UNDER_TEST is e.g. "shop.price.x_with_tax__mutmut_1"
+        module, _, function = os.environ.get("MUTANT_UNDER_TEST", "").rpartition(".")
+        if "__mutmut_" in function:
+            test_file = f"test_{module.rpartition('.')[2]}.py"
+            items[:] = [item for item in items if item.path.name == test_file]
+
+Mutants only reached by tests of other modules are reported as "no tests". The
+hook compares the names of the files, so adapt it if two packages have a module
+of the same name. It does not work with ``spawn_mutants_per_worker``, because
+such a worker collects the tests only once for all of its mutants.
 
 
 Confirm survivors with the whole test suite
@@ -883,9 +941,13 @@ so a function that a changed function newly calls gets its tests.
 Adding or removing a ``# pragma: no mutate`` renumbers the mutants after it in
 the same function, so mutmut re-tests those too.
 
-Mutmut hashes every Python source file to find those that changed, so an edit
-is also found if a tool set the old modification time of the file again. In a
-project where reading all source files is slow, for example on a network drive,
+Mutmut hashes Python source files and data files copied from source paths
+into the mutants directory. This also detects edits that preserve or move
+back the modification time. If an earlier version tested an old copy of a
+data file, move the existing ``mutants_dir`` (by default ``mutants/``) aside
+once and run ``mutmut run`` again to rebuild the cached results.
+
+In a project where reading all source files is slow, for example on a network drive,
 this option makes mutmut read only the files whose status change time
 (``ctime``), modification time, size or inode changed:
 
