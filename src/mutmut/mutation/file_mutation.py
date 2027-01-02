@@ -52,6 +52,10 @@ ENUM_BASE_NAMES = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
 NEVER_MUTATE_FUNCTION_CALLS = {"len", "isinstance"}
 
 
+def _hash_of_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    return hashlib.sha256(ast.dump(node, annotate_fields=False).encode()).hexdigest()[:12]
+
+
 def compute_function_hashes(
     source_code: str | bytes,
     accept: Callable[[str], bool] | None = None,
@@ -81,6 +85,20 @@ def compute_function_hashes(
 
     _visit(tree.body)
     return {key: hashlib.sha256("\n".join(dumps).encode()).hexdigest()[:12] for key, dumps in definitions.items()}
+
+
+def compute_mutant_hashes(mutated_module: ast.Module) -> dict[str, str]:
+    """name of each generated function (x_foo__mutmut_1 / xǁClassǁmethod__mutmut_1) -> hash of its AST"""
+    hashes: dict[str, str] = {}
+    bodies = [mutated_module.body]
+    while bodies:
+        for node in bodies.pop():
+            if isinstance(node, ast.ClassDef):
+                bodies.append(node.body)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_mutated_method_name(node.name):
+                # Functions with the same name also share the names of their mutants, and those are tested together.
+                hashes[node.name] = hashes.get(node.name, "") + _hash_of_function(node)
+    return hashes
 
 
 def _compute_mutated_function_hashes(
