@@ -2644,7 +2644,7 @@ def test_timeout_config_change_resets_only_timeouts(tmp_path, monkeypatch):
     monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(timeout_multiplier=30.0))
     _write_meta({"timed_out": 36, "killed": 1, "survived": 0})
 
-    force_full = _apply_config_change_invalidation({})
+    force_full = _apply_config_change_invalidation()
 
     assert force_full is False
     assert _load_results() == {"timed_out": None, "killed": 1, "survived": 0}
@@ -2669,7 +2669,7 @@ def test_mutant_generation_config_change_resets_all_results(tmp_path, monkeypatc
     monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(**overrides))
     _write_meta({"first": 1, "second": 0, "uncached": None})
 
-    force_full = _apply_config_change_invalidation({})
+    force_full = _apply_config_change_invalidation()
 
     assert force_full is False
     assert _load_results() == {"first": None, "second": None, "uncached": None}
@@ -2677,27 +2677,40 @@ def test_mutant_generation_config_change_resets_all_results(tmp_path, monkeypatc
     reset_state()
 
 
-def test_type_check_config_change_resets_symmetric_difference(tmp_path, monkeypatch):
-    """A type-check command change re-tests verdicts whose type-check status flips."""
+@pytest.mark.parametrize("previous", [0, 1], ids=["survived", "killed"])
+def test_type_check_reuses_only_current_results(tmp_path, monkeypatch, previous):
+    """An uncovered mutant is not caught, even if the checker still rejects it."""
     reset_state()
     monkeypatch.chdir(tmp_path)
-    old_cfg = _config_for_invalidation(type_check_command=["old"])
-    state().old_config_fingerprint = old_cfg.config_fingerprint()
+    kept, lost, released, new, uncovered = [f"my.x_{n}__mutmut_1" for n in range(5)]
+    src = _write_meta({kept: 37, lost: 37, released: 33, new: previous, uncovered: 33})
+    data = SourceFileMutationData(path=src)
+    data.load()
+    data.type_check_error_by_key = {kept: "old", lost: "old"}
+    data.durations_by_key = {new: 0.12}
+    if previous == 1:
+        data.first_failing_test_by_key[new] = "test_bar"
+    data.save()
+    state().tests_by_mangled_function_name["my.x_0"] = {"test_foo"}
+    state().tests_by_mangled_function_name["my.x_3"] = {"test_bar"}
+    state().import_time_functions = {"my.x_2"}
+    rejection = Mock()
+    rejection.error.error_description = "current"
 
-    monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(type_check_command=["new"]))
-    # was_caught: cached 37 but no longer caught -> reset; now_caught: survived but newly caught -> reset;
-    # still_caught: 37 and still caught -> keep; untouched: survived and not caught -> keep
-    _write_meta({"was_caught": 37, "now_caught": 0, "still_caught": 37, "untouched": 0})
+    rejected = dict.fromkeys([kept, lost, new, uncovered], rejection)
+    mutmut.__main__._reconcile_type_check_results(data, rejected)
 
-    force_full = _apply_config_change_invalidation({"now_caught": object(), "still_caught": object()})
+    data.load()
+    assert data.exit_code_by_key == {kept: 37, lost: None, released: None, new: None, uncovered: 33}
+    assert data.type_check_error_by_key == {kept: "current"}
+    assert not data.durations_by_key
+    assert not data.first_failing_test_by_key
 
-    assert force_full is False
-    assert _load_results() == {
-        "was_caught": None,
-        "now_caught": None,
-        "still_caught": 37,
-        "untouched": 0,
-    }
+    # A different message alone must also reach the saved result.
+    rejection.error.error_description = "revised"
+    mutmut.__main__._reconcile_type_check_results(data, rejected)
+    data.load()
+    assert data.type_check_error_by_key == {kept: "revised"}
     reset_state()
 
 
@@ -2712,7 +2725,7 @@ def test_global_pytest_change_forces_full_rerun(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(pytest_add_cli_args=["-x"]))
     _write_meta({"a": 1, "b": 0, "c": 36})
 
-    force_full = _apply_config_change_invalidation({})
+    force_full = _apply_config_change_invalidation()
 
     assert force_full is True
     assert all(v is None for v in _load_results().values())
@@ -2730,7 +2743,7 @@ def test_no_config_change_keeps_all_results(tmp_path, monkeypatch):
     monkeypatch.setattr(mutmut.__main__, "config", lambda: cfg)
     _write_meta({"a": 1, "b": 0, "c": 36})
 
-    force_full = _apply_config_change_invalidation({})
+    force_full = _apply_config_change_invalidation()
 
     assert force_full is False
     assert _load_results() == {"a": 1, "b": 0, "c": 36}
@@ -2745,7 +2758,7 @@ def test_absent_fingerprint_is_silent(tmp_path, monkeypatch):
     monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation(pytest_add_cli_args=["-x"]))
     _write_meta({"a": 1, "b": 0})
 
-    force_full = _apply_config_change_invalidation({})
+    force_full = _apply_config_change_invalidation()
 
     assert force_full is False
     assert _load_results() == {"a": 1, "b": 0}
@@ -2776,7 +2789,7 @@ def test_warning_after_a_config_change_does_not_say_that_results_were_kept(tmp_p
     state().old_watched_file_hashes = {"pyproject.toml": "deadbeef0000"}
     _write_meta({"first": 1, "second": 0, "uncached": None})
 
-    assert _apply_config_change_invalidation({}) is False
+    assert _apply_config_change_invalidation() is False
 
     out = capsys.readouterr().out
     assert "1 dependency file(s) changed since the last full run: pyproject.toml" in out

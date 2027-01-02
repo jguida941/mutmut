@@ -387,8 +387,6 @@ class Config:
             "timeout": _hash((self.timeout_multiplier, self.timeout_constant)),
             # turning it on makes a cached survivor provisional
             "confirm_survivors": _hash(self.confirm_survivors),
-            # only changes the type-check pre-filter
-            "type_check": _hash(tuple(self.type_check_command)),
             # Filtering changes mutant numbering, so no cached verdict is safe to reuse.
             "mutant_generation": _hash(
                 (
