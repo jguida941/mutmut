@@ -1237,9 +1237,13 @@ def collect_or_load_stats(
                 exit(1)
 
         selection_changed = previous_tests != all_tests_result.ids
-        if selection_changed:
-            if removed := previous_tests - all_tests_result.ids:
-                print(f"Removed {len(removed)} obsolete test names")
+        # Edits and deletions are handled by _forget_tests_in_changed_files above.
+        deselected = previous_tests - all_tests_result.ids
+        if deselected:
+            changed_files = {p for p in _changed_test_files() if not _is_conftest(p)}
+            deselected = {t for t in deselected if _test_file_of(t) not in changed_files}
+        if deselected:
+            print(f"Removed {len(deselected)} obsolete test names")
             edited_functions.update(_recollect_test_selection(runner))
             new_tests = set()
         else:
@@ -1250,7 +1254,7 @@ def collect_or_load_stats(
 
         _reset_results_for_test_changes(edited_functions, new_tests, selection_changed=selection_changed)
 
-        if not selection_changed and (new_functions := _new_functions_without_tests()):
+        if not deselected and (new_functions := _new_functions_without_tests()):
             print(
                 f"Found {len(new_functions)} newly mutated function(s) without known tests, rerunning stats collection"
             )

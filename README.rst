@@ -920,12 +920,18 @@ function, and test files as described below.
 
 Test files are tracked by their content. If you edit or delete a test file,
 mutmut re-runs the mutants of the functions its tests covered, so removing an
-assertion won't leave old ``killed`` results around. When the set of selected tests
-changes, mutmut collects stats again for the selected suite. For example, a
-different test may now be the first to use a shared fixture. Mutmut re-tests
-mutants whose recorded coverage changed and rechecks results that depend on
-the whole suite. Changes to a ``conftest.py`` are handled like a dependency
-file change (see ``on_dependency_change`` below), since they can affect any test.
+assertion won't leave old ``killed`` results around. New tests also re-run the
+``survived`` and ``no tests`` mutants of the functions they cover.
+
+If pytest stops selecting a test whose file hasn't changed (for example,
+with ``--deselect``), mutmut collects stats again for the selected suite.
+A different test may now be the first to use a shared fixture. Mutmut
+re-tests mutants whose coverage changed. Adding a test alone keeps stats
+collection incremental. Any change to the selection also rechecks results
+that depend on the whole suite.
+
+Changes to a ``conftest.py`` are handled like a dependency file change (see
+``on_dependency_change`` below), since they can affect any test.
 
 On a full run with git available, mutmut also records the content hashes of the
 tracked non-Python files. This means a later run in an environment without git

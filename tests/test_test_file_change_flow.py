@@ -22,6 +22,7 @@ from mutmut.workers.isolation import MutantRunner
 
 TEST_FOO = "tests/test_a.py::test_foo"
 TEST_BAR = "tests/test_b.py::test_bar"
+TEST_NEW = "tests/test_new.py::test_new"
 FOO = "mymod.x_foo"
 BAR = "mymod.x_bar"
 FUNCTION_HASHES = {FOO: "foo-hash", BAR: "bar-hash"}
@@ -68,7 +69,7 @@ def _incremental_run(*, selected=frozenset({TEST_FOO, TEST_BAR})) -> Mock:
     def collect_stats(tests):
         for test in tests or selected:
             state().duration_by_test[test] = 0.01
-            if test == TEST_FOO:
+            if test in {TEST_FOO, TEST_NEW}:
                 state().tests_by_mangled_function_name[FOO].add(test)
             if test == TEST_BAR:
                 state().tests_by_mangled_function_name[BAR].add(test)
@@ -111,6 +112,25 @@ def test_unchanged_test_files_keep_stats_and_results():
 
     runner.collect_stats.assert_not_called()
     assert _results() == {f"{FOO}__mutmut_1": 1, f"{BAR}__mutmut_1": 1}
+
+
+@pytest.mark.usefixtures("project")
+def test_adding_a_test_only_collects_its_stats_and_keeps_existing_kills():
+    Path("tests/test_new.py").write_text("def test_new(): pass\n")
+    runner = _incremental_run(selected={TEST_FOO, TEST_BAR, TEST_NEW})
+
+    runner.collect_stats.assert_called_once_with({TEST_NEW})
+    assert TEST_NEW in state().tests_by_mangled_function_name[FOO]
+    assert _results() == {f"{FOO}__mutmut_1": 1, f"{BAR}__mutmut_1": 1}
+
+
+@pytest.mark.usefixtures("project")
+def test_deleted_test_file_resets_its_verdict_without_recollecting_the_suite():
+    Path("tests/test_a.py").unlink()
+    runner = _incremental_run(selected={TEST_BAR})
+
+    runner.collect_stats.assert_not_called()
+    assert _results() == {f"{FOO}__mutmut_1": None, f"{BAR}__mutmut_1": 1}
 
 
 @pytest.mark.usefixtures("project")

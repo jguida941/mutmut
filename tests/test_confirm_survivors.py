@@ -248,4 +248,9 @@ def test_deselecting_the_first_fixture_user_changes_which_test_calls_answer(proj
 
     monkeypatch.delenv("PYTEST_ADDOPTS")
     _run_mutmut(project, confirm_survivors=False)
+    # Adding the weaker test back does not remove the test that killed these mutants.
+    assert _verdicts("answer") == {"killed"}
+
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--deselect=tests/test_confirm_second.py::test_the_answer")
+    _run_mutmut(project, confirm_survivors=False)
     assert _verdicts("answer") == {"survived"}
