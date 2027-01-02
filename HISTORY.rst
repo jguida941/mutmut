@@ -4,6 +4,7 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+* Document how to run only the tests of the mutated module for its mutants, with a hook in ``conftest.py``, as it was possible in mutmut 2 with ``mutmut_config.py``
 * Fix ``mutmut run`` failing with ``AttributeError: module 'pytest' has no attribute 'Config'`` when pytest 6.2.5 is installed, broken since 3.10.0
 * Stop timed-out mutants from dumping core on systems whose ``core_pattern`` pipes dumps to a handler such as ``systemd-coredump``. Each worker lowers its soft ``RLIMIT_CORE`` to ``1`` (when the hard limit allows it) beside ``RLIMIT_CPU``, keeping ``SIGXCPU``'s default action so C-blocked workers still terminate and subprocesses inherit the limit (`#681`)
 * Fix mutants keeping their results after ``mutants/mutmut-stats.json`` was deleted, or was cut off by a run that was stopped while writing it. Mutmut took the next run for a first one and recorded the tests, the config and the watched files as they were then, so a test or a config that had changed since the results were made was never noticed, in later runs either. Every mutant is now tested again when the file is missing or cannot be read

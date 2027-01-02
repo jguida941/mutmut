@@ -305,6 +305,32 @@ Mutants in default argument values always get every test that calls the function
 older Pythons, mutants get every test that calls their function.
 
 
+Run only the tests of the mutated module
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A mutant also counts as killed if a test of another module fails. To find out
+what the tests of each module miss, run only these tests for its mutants, with
+a hook in ``tests/conftest.py``. For instance, if ``test_price.py`` has the
+tests of ``price.py``:
+
+.. code-block:: python
+
+    import os
+
+
+    def pytest_collection_modifyitems(items):
+        # MUTANT_UNDER_TEST is e.g. "shop.price.x_with_tax__mutmut_1"
+        module, _, function = os.environ.get("MUTANT_UNDER_TEST", "").rpartition(".")
+        if "__mutmut_" in function:
+            test_file = f"test_{module.rpartition('.')[2]}.py"
+            items[:] = [item for item in items if item.path.name == test_file]
+
+Mutants only reached by tests of other modules are reported as "no tests". The
+hook compares the names of the files, so adapt it if two packages have a module
+of the same name. It does not work with ``spawn_mutants_per_worker``, because
+such a worker collects the tests only once for all of its mutants.
+
+
 Confirm survivors with the whole test suite
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
