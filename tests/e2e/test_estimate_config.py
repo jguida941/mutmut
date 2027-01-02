@@ -80,7 +80,8 @@ def test_estimates_after_generating_new_code_without_stats(project, name):
     assert mutmut(project, "prepare", "--max-children", "1").returncode == 0
     assert b"<no tests> calc.x_other__mutmut_1" in mutmut(project, "print-time-estimates").stdout
 
-    source.write_text(initial + f"\n\ndef {name}(x, y):\n    return x - y\n")
+    # The parentheses change the file size so Python won't reuse a .pyc written in the same second.
+    source.write_text(initial + f"\n\ndef {name}(x, y):\n    return (x - y)\n")
     tests = project / "tests/test_calc.py"
     tests.write_text(tests.read_text() + f"    from calc import {name}\n    assert {name}(8, 3) == 5\n")
     assert mutmut(project, "prepare", "--no-stats", "--max-children", "1").returncode == 0

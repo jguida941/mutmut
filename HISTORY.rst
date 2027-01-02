@@ -5,7 +5,6 @@ Unreleased
 ~~~~~~~~~~
 
 * ``mutmut print-time-estimates`` uses saved test statistics instead of collecting them. This keeps a report from hiding changes to tests or pytest options from the next run. If statistics are missing or do not match the requested mutants, run ``mutmut prepare`` or ``mutmut run`` first.
-
 * Stop timed-out mutants from dumping core on systems whose ``core_pattern`` pipes dumps to a handler such as ``systemd-coredump``. Each worker lowers its soft ``RLIMIT_CORE`` to ``1`` (when the hard limit allows it) beside ``RLIMIT_CPU``, keeping ``SIGXCPU``'s default action so C-blocked workers still terminate and subprocesses inherit the limit (`#681`)
 * Fix mutants keeping their results after ``mutants/mutmut-stats.json`` was deleted, or was cut off by a run that was stopped while writing it. Mutmut took the next run for a first one and recorded the tests, the config and the watched files as they were then, so a test or a config that had changed since the results were made was never noticed, in later runs either. Every mutant is now tested again when the file is missing or cannot be read
 * Skip dict keyword mutations whose ``XX``-suffixed name collides with an existing keyword argument in the same call, avoiding a ``SyntaxError`` that breaks compilation of the mutated file
