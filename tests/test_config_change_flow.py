@@ -94,7 +94,7 @@ def test_rerun_uses_changed_data_even_with_the_old_mtime(monkeypatch):
     data = Path("src/limit.txt")
     data.write_text("10")
     Path("tests").mkdir()
-    Path("tests/test_limit.py").write_text(
+    Path("tests/test_watched_limit_rerun.py").write_text(
         "from pathlib import Path\nfrom mymod import answer\n\n"
         "def test_answer():\n    assert answer() <= int(Path('src/limit.txt').read_text())\n"
     )
