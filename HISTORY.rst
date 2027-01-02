@@ -4,7 +4,6 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
-* Fix ``mutmut run`` and ``mutmut prepare`` reusing stale results when the type checker changes its verdict or diagnostic without a change to the command, for example after editing a stub file
 * Stop timed-out mutants from dumping core on systems whose ``core_pattern`` pipes dumps to a handler such as ``systemd-coredump``. Each worker lowers its soft ``RLIMIT_CORE`` to ``1`` (when the hard limit allows it) beside ``RLIMIT_CPU``, keeping ``SIGXCPU``'s default action so C-blocked workers still terminate and subprocesses inherit the limit (`#681`)
 * Fix mutants keeping their results after ``mutants/mutmut-stats.json`` was deleted, or was cut off by a run that was stopped while writing it. Mutmut took the next run for a first one and recorded the tests, the config and the watched files as they were then, so a test or a config that had changed since the results were made was never noticed, in later runs either. Every mutant is now tested again when the file is missing or cannot be read
 * Skip dict keyword mutations whose ``XX``-suffixed name collides with an existing keyword argument in the same call, avoiding a ``SyntaxError`` that breaks compilation of the mutated file
@@ -16,6 +15,7 @@ Unreleased
 * Fix ``mutmut run`` stopping with "could not find any test case for any mutant" when ``only_mutate`` excludes a file named ``x_*.py`` and the tested functions are in the ``__init__.py`` of its package. Mutmut took the functions of that package for functions outside ``only_mutate``, and did not see that the functions of an excluded file in a package named ``x_*`` are
 * Add ``mutmut export-html --only-survivors``, which only reports on the files that have a surviving mutant. The summary still counts all mutants of those files (`#214`)
 * Add ``mutmut prepare``, which generates the mutants and collects the stats like ``mutmut run``, and stops before it tests a mutant. With ``--no-stats`` it only generates the mutants, so that ``mutmut results --all true`` can list them without running any test (`#753`)
+* Fix ``mutmut run`` and ``mutmut prepare`` reusing stale results when the type checker changes its verdict or diagnostic without a change to the command, for example after editing a stub file
 * Fix mutants of a default value surviving when the tests reach the function through code that reads the defaults from ``inspect.signature``, as command line and web frameworks do. Calls used the default of the mutant, but the signature still showed the default of the source, so such code filled in the old value
 * Fix the results of a source file getting lost when you stop the run at the moment that mutmut writes them
 * Fix the mutants of a property with a setter or a deleter keeping their results after the getter was edited. The mutants are those of the getter, but mutmut compared the hash of the last function with that name, which is the setter. The hash now covers every definition of the name, so mutants of such properties, and of functions with ``@overload`` definitions, are tested again once
