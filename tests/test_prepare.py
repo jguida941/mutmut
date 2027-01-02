@@ -124,3 +124,62 @@ def test_prepare_keeps_the_results_of_unchanged_code(project, args):
 
     assert _results(project) == results
     assert {run for run in _runs(project) if "__mutmut_" in run} == {NAMES[0]}
+
+
+def test_prepare_rechecks_type_checker_results_after_a_stub_change(project, monkeypatch):
+    """The same mypy command can reject a different mutant. Keep the other function's results."""
+    support = project / "support"
+    support.mkdir()
+    (support / "typeddep.py").write_text("def take(x):\n    return x + 2 if x is not None else 0\n")
+    stub = support / "typeddep.pyi"
+    original = "from typing import Literal\ndef take(x: Literal[1] | None) -> int: ...\n"
+    stub.write_text(original)
+    monkeypatch.setenv("MYPYPATH", str(support))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(support), os.environ.get("PYTHONPATH", "")]))
+    _edit(
+        project,
+        SOURCE,
+        "def add(a, b):\n    return a + b",
+        "from typeddep import take\n\ndef add(a, b) -> int:\n    return take(1)",
+    )
+    _edit(
+        project,
+        "pyproject.toml",
+        "[tool.mutmut]",
+        '[tool.mutmut]\ntype_check_command = ["mypy", "src/", "--output", "json", "--no-incremental"]',
+    )
+    first, second = "prepared_app.x_add__mutmut_1", "prepared_app.x_add__mutmut_2"
+
+    _mutmut(project, "run")
+    old = _results(project)
+    assert (old[first], old[second]) == (1, 37)
+    _runs(project)
+
+    stub.write_text("def take(x: int) -> int: ...\n")
+    _mutmut(project, "prepare")
+    assert _results(project) == {**old, first: None, second: None}
+    assert not _runs(project)
+
+    _mutmut(project, "run")
+    assert _results(project) == {**old, first: 37, second: 1}
+    assert [run for run in _runs(project) if "__mutmut_" in run] == [second]
+
+    # A direct run must also notice the change without a preceding prepare.
+    stub.write_text(original)
+    _mutmut(project, "run")
+    assert _results(project) == old
+    assert [run for run in _runs(project) if "__mutmut_" in run] == [first]
+
+    _mutmut(project, "run")
+    assert _results(project) == old
+    assert not _runs(project)
+
+    # Skipping the check preserves the result. A check with no rejections releases the last mutant.
+    stub.write_text("def take(x: int | None) -> int: ...\n")
+    _mutmut(project, "prepare", "--no-stats")
+    assert _results(project) == old
+    assert not _runs(project)
+
+    _mutmut(project, "run")
+    assert _results(project) == {**old, second: 1}
+    assert [run for run in _runs(project) if "__mutmut_" in run] == [second]

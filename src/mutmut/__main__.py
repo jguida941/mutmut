@@ -1120,7 +1120,7 @@ def _mutant_filters_changed() -> bool:
     return "mutant_generation" in _changed_config_groups(load_config_fingerprint())
 
 
-def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, object]) -> bool:
+def _apply_config_change_invalidation() -> bool:
     """Reset only the cached verdicts a config / dependency change could have invalidated.
 
     Returns True if a full stats recollection is required (a global pytest config change
@@ -1158,12 +1158,6 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
     if "timeout" in changed_groups:
         reset += _reset_mutant_results(lambda key, exit_code: status_by_exit_code[exit_code] == "timeout")
 
-    # The type-check pre-filter runs fresh every run; only verdicts whose type-check
-    # status flips are stale -> reset the symmetric difference of old (==37) and new.
-    if "type_check" in changed_groups:
-        caught = set(mutants_caught_by_type_checker)
-        reset += _reset_mutant_results(lambda key, exit_code: (exit_code == 37) != (key in caught))
-
     if reset:
         print(f"    Re-testing {reset} mutant(s) because the mutmut config changed")
 
@@ -1173,7 +1167,6 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
 def collect_or_load_stats(
     runner: MutantRunner,
     *,
-    mutants_caught_by_type_checker: dict[str, Any] | None = None,
     apply_config_invalidation: bool = False,
     invalidate_stale_callers: bool = True,
 ) -> None:
@@ -1193,7 +1186,7 @@ def collect_or_load_stats(
 
     force_full = False
     if did_load and apply_config_invalidation:
-        force_full = _apply_config_change_invalidation(mutants_caught_by_type_checker or {})
+        force_full = _apply_config_change_invalidation()
 
     full_run = not did_load or force_full
     if full_run:
@@ -1440,8 +1433,43 @@ def badge(input_path: Path | None, output: Path, label: str) -> None:
     print(f"Saved mutation badge to {output}")
 
 
+def _result_without_worker(name: str, tests: set[str], rejected: bool) -> int | None:
+    """No tests takes precedence over a type error. Import-only mutants can still run the suite."""
+    if tests:
+        return 37 if rejected else None
+    if not rejected and mangled_name_from_mutant_name(name) in state().import_time_functions:
+        return None
+    return 33
+
+
+def _reconcile_type_check_results(data: SourceFileMutationData, rejected: dict[str, FailedTypeCheckMutant]) -> None:
+    """Check the current decisions, not the command line: even a stub edit can change them."""
+    errors: dict[str, str | None] = {}
+    dirty = False
+    for name, result in data.exit_code_by_key.items():
+        if result not in (None, 33, 37) and name not in rejected:
+            continue
+        if result is not None:
+            tests = get_tests_to_run_for_mutant(data, name)
+            if result != _result_without_worker(name, tests, name in rejected):
+                data.exit_code_by_key[name] = None
+                dirty = True
+            elif result == 37:
+                errors[name] = rejected[name].error.error_description
+
+        # A pending or filtered mutant has no worker result to report.
+        if data.durations_by_key.pop(name, None) is not None:
+            dirty = True
+        if data.first_failing_test_by_key.pop(name, None) is not None:
+            dirty = True
+
+    if dirty or errors != data.type_check_error_by_key:
+        data.type_check_error_by_key = errors
+        data.save()
+
+
 def collect_source_file_mutation_data(
-    *, mutant_names: tuple[str, ...] | list[str]
+    *, mutant_names: tuple[str, ...] | list[str], rejected: dict[str, FailedTypeCheckMutant] | None = None
 ) -> tuple[
     list[tuple[SourceFileMutationData, str, int | None]],
     dict[str, SourceFileMutationData],
@@ -1452,6 +1480,8 @@ def collect_source_file_mutation_data(
         assert str(path) not in source_file_mutation_data_by_path
         m = SourceFileMutationData(path=path)
         m.load()
+        if rejected is not None:
+            _reconcile_type_check_results(m, rejected)
         source_file_mutation_data_by_path[str(path)] = m
 
     mutants = [
@@ -1647,9 +1677,8 @@ def prepare(*, max_children: int | None, no_stats: bool) -> None:
     if max_children is None:
         max_children = os.cpu_count() or 4
     _generate_mutants(max_children)
-    if not no_stats:
-        _type_check_and_collect_stats(max_children)
-    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=[])
+    rejected = None if no_stats else _type_check_and_collect_stats(max_children)[1]
+    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=[], rejected=rejected)
     if not no_stats:
         _check_test_to_mutant_associations(source_file_mutation_data_by_path)
     not_checked = sum(result is None for _, _, result in mutants)
@@ -1794,11 +1823,7 @@ def _type_check_and_collect_stats(max_children: int) -> tuple[MutantRunner, dict
 
     # TODO: run these steps only if we have mutants to test
 
-    collect_or_load_stats(
-        runner,
-        mutants_caught_by_type_checker=mutants_caught_by_type_checker,
-        apply_config_invalidation=True,
-    )
+    collect_or_load_stats(runner, apply_config_invalidation=True)
 
     return runner, mutants_caught_by_type_checker, _update_import_time_functions()
 
@@ -1814,7 +1839,9 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
     _generate_mutants(max_children)
     runner, mutants_caught_by_type_checker, collection_seconds = _type_check_and_collect_stats(max_children)
 
-    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(mutant_names=mutant_names)
+    mutants, source_file_mutation_data_by_path = collect_source_file_mutation_data(
+        mutant_names=mutant_names, rejected=mutants_caught_by_type_checker
+    )
 
     _check_test_to_mutant_associations(source_file_mutation_data_by_path)
 
@@ -1942,21 +1969,19 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
             if forget_killers:
                 killers_file(mutant_name).unlink(missing_ok=True)
 
-            if not tests and runs_at_import(mutant_name):
-                mutation_data_by_mutant_name[mutant_name] = mutation_data
-                import_time_mutants.append(mutant_name)
+            failure = mutants_caught_by_type_checker.get(mutant_name)
+            skipped = _result_without_worker(mutant_name, tests, failure is not None)
+            if skipped is not None:
+                mutation_data.exit_code_by_key[mutant_name] = skipped
+                if skipped == 37:
+                    assert failure is not None
+                    mutation_data.type_check_error_by_key[mutant_name] = failure.error.error_description
+                mutation_data.save()
                 continue
 
             if not tests:
-                mutation_data.exit_code_by_key[mutant_name] = 33
-                mutation_data.save()
-                continue
-
-            failed_type_check_mutant = mutants_caught_by_type_checker.get(mutant_name)
-            if failed_type_check_mutant:
-                mutation_data.exit_code_by_key[mutant_name] = 37
-                mutation_data.type_check_error_by_key[mutant_name] = failed_type_check_mutant.error.error_description
-                mutation_data.save()
+                mutation_data_by_mutant_name[mutant_name] = mutation_data
+                import_time_mutants.append(mutant_name)
                 continue
 
             # Block for a free worker slot before submitting more work.
