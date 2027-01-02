@@ -124,3 +124,41 @@ def test_prepare_keeps_the_results_of_unchanged_code(project, args):
 
     assert _results(project) == results
     assert {run for run in _runs(project) if "__mutmut_" in run} == {NAMES[0]}
+
+
+def test_deselecting_the_killing_test(project, monkeypatch):
+    # Only add changes verdict. A second test still calls it but accepts subtraction too.
+    with (project / TEST).open("a", encoding="utf-8") as f:
+        f.write("\n\ndef test_weak():\n    log()\n    assert add(1, 2) != 0\n")
+    _mutmut(project, "run")
+    assert _results(project)[NAMES[0]] == 1
+    _runs(project)
+
+    monkeypatch.setenv("PYTEST_ADDOPTS", f"--deselect={TEST}::test_add")
+    assert "Removed 1 obsolete test names" in _mutmut(project, "run")
+    assert _results(project)[NAMES[0]] == 0
+    assert [name for name in _runs(project) if name in NAMES] == [NAMES[0]]
+
+    monkeypatch.delenv("PYTEST_ADDOPTS")
+    _mutmut(project, "run")
+    assert _results(project)[NAMES[0]] == 1
+    _runs(project)
+    _mutmut(project, "run")
+    assert not _runs(project)
+
+
+def test_unchanged_selection_includes_tests_added_by_a_pytest_hook(project):
+    (project / "tests/conftest.py").write_text(
+        """import pytest
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    items.append(pytest.Function.from_parent(items[0].parent, name="test_extra", callobj=lambda: None))
+""",
+        encoding="utf-8",
+    )
+    _mutmut(project, "prepare")
+    assert "stats" in _runs(project)
+
+    _mutmut(project, "prepare")
+    assert not _runs(project)

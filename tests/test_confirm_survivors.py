@@ -235,3 +235,17 @@ def test_a_named_mutant_runs_without_the_setting_although_another_test_fails(pro
     _run_mutmut(project, confirm_survivors=False, mutant_names=("confirm_app.x_double__mutmut_1",))
 
     assert _verdicts("double") == {"survived"}
+
+
+def test_deselecting_the_first_fixture_user_changes_which_test_calls_answer(project, monkeypatch):
+    _run_mutmut(project, confirm_survivors=False)
+    assert _verdicts("answer") == {"survived"}
+
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--deselect=tests/test_confirm_first.py::test_there_is_an_answer")
+    _run_mutmut(project, confirm_survivors=False)
+
+    assert _verdicts("answer") == {"killed"}
+
+    monkeypatch.delenv("PYTEST_ADDOPTS")
+    _run_mutmut(project, confirm_survivors=False)
+    assert _verdicts("answer") == {"survived"}

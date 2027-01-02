@@ -571,7 +571,6 @@ def run_stats_collection(runner: MutantRunner, tests: Iterable[str] | None = Non
         exit(1)
 
     set_line_source_hashes(get_function_sources_by_key(walk_mutatable_files()))
-    save_stats()
 
 
 def _copied_function_keys() -> set[str]:
@@ -776,32 +775,31 @@ def _forget_tests_in_changed_files() -> set[str]:
     return covered
 
 
-def _reset_results_for_test_changes(edited_functions: set[str], recollected_tests: set[str]) -> None:
-    """Reset verdicts that new or edited tests may have changed.
+def _reset_results_for_test_changes(
+    edited_functions: set[str], recollected_tests: set[str], *, selection_changed: bool = False
+) -> None:
+    """Reset verdicts that new, edited or deselected tests may have changed.
 
-    Functions an edited test used to cover get all their verdicts reset (a weaker test
-    can turn a kill into a survivor). Functions that new/edited tests now cover only get
-    survived and "no tests" reset, since extra coverage can't un-kill a mutant.
+    Reset all verdicts for functions an edited test used to cover or whose coverage
+    changed with the selection. For extra coverage found during incremental stats
+    collection, reset only survivors and mutants without tests.
     """
     newly_covered = {
         f for f, tests in state().tests_by_mangled_function_name.items() if tests & recollected_tests
     } - edited_functions
-    # The run of the whole suite is not tied to the tests that cover a function, so for its results any test
-    # file counts. Not asked of recollected_tests, which also holds tests that are collected again only because
-    # a function changed.
-    test_files_changed = any(not _is_conftest(p) for p in _changed_test_files())
-    recheck = config().confirm_survivors and test_files_changed
-    recheck_functions = (
-        state().import_time_functions if config().test_import_time_mutants and test_files_changed else set()
-    )
-    if not edited_functions and not newly_covered and not test_files_changed:
+    # Any test can affect a whole-suite verdict. Recollecting the same tests after
+    # a source edit alone does not change which tests belong to the suite.
+    suite_changed = selection_changed or any(not _is_conftest(p) for p in _changed_test_files())
+    recheck = config().confirm_survivors and suite_changed
+    recheck_functions = state().import_time_functions if config().test_import_time_mutants and suite_changed else set()
+    if not edited_functions and not newly_covered and not suite_changed:
         return
 
     def should_reset(key: str, exit_code: int) -> bool:
         function = mangled_name_from_mutant_name(key)
         if function in edited_functions:
             return True
-        if test_files_changed and exit_code == KILLED_BY_WHOLE_SUITE_EXIT_CODE:
+        if suite_changed and exit_code == KILLED_BY_WHOLE_SUITE_EXIT_CODE:
             return True
         status = status_by_exit_code[exit_code]
         # The run of the whole suite can also end in a timeout or a crash, which any test may be behind
@@ -1061,6 +1059,9 @@ def _reset_mutant_results(should_reset: Callable[[str, int], bool]) -> int:
         for key, exit_code in list(m.exit_code_by_key.items()):
             if exit_code is not None and should_reset(key, exit_code):
                 m.exit_code_by_key[key] = None
+                m.first_failing_test_by_key.pop(key, None)
+                m.durations_by_key.pop(key, None)
+                m.type_check_error_by_key.pop(key, None)
                 dirty = True
                 count += 1
         if dirty:
@@ -1109,6 +1110,28 @@ def _mutant_filters_changed() -> bool:
     return "mutant_generation" in _changed_config_groups(load_config_fingerprint())
 
 
+def _clear_test_stats() -> None:
+    state().duration_by_test.clear()
+    state().tests_by_mangled_function_name.clear()
+    state().function_dependencies.clear()
+    state().lines_by_function_and_test.clear()
+    state().line_source_hash_by_function.clear()
+
+
+def _recollect_test_selection(runner: MutantRunner) -> set[str]:
+    """A different test may now be the first to use a shared fixture. Find which functions changed coverage."""
+    before = state().tests_by_mangled_function_name.copy()
+    before_lines = state().lines_by_function_and_test.copy()
+    _clear_test_stats()
+    run_stats_collection(runner)
+    after = state().tests_by_mangled_function_name
+    return {
+        f
+        for f in before.keys() | after.keys()
+        if before.get(f) != after.get(f) or before_lines.get(f) != state().lines_by_function_and_test.get(f)
+    }
+
+
 def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, object]) -> bool:
     """Reset only the cached verdicts a config / dependency change could have invalidated.
 
@@ -1126,11 +1149,7 @@ def _apply_config_change_invalidation(mutants_caught_by_type_checker: dict[str, 
         # With on_dependency_change = "rerun", mutmut has already said that it re-tests all mutants.
         if not dependency_rerun:
             print("    Re-testing all mutants because the mutmut config changed")
-        state().duration_by_test.clear()
-        state().tests_by_mangled_function_name.clear()
-        state().function_dependencies.clear()
-        state().lines_by_function_and_test.clear()
-        state().line_source_hash_by_function.clear()
+        _clear_test_stats()
         return True
 
     reset = 0
@@ -1191,6 +1210,7 @@ def collect_or_load_stats(
         # Run full stats
         run_stats_collection(runner)
     else:
+        previous_tests = collected_test_names().union(*state().tests_by_mangled_function_name.values())
         # before the cleanup, which forgets the tests of deleted modules' functions
         _reset_results_for_function_changes()
         _cleanup_stale_stats()
@@ -1198,9 +1218,6 @@ def collect_or_load_stats(
             drop_stale_line_data(get_function_sources_by_key(walk_mutatable_files()))
         if config().track_dependencies and invalidate_stale_callers:
             _invalidate_stale_dependency_edges()
-        # until their tests are found, so that the next run looks again if this one is stopped
-        state().functions_without_stats = _new_functions_without_tests()
-        save_stats()
 
         # tests in edited files are forgotten here so they get picked up as new tests below
         edited_functions = _forget_tests_in_changed_files()
@@ -1215,23 +1232,27 @@ def collect_or_load_stats(
                 print("Failed to collect list of tests")
                 exit(1)
 
-        all_tests_result.clear_out_obsolete_test_names()
+        selection_changed = previous_tests != all_tests_result.ids
+        if selection_changed:
+            if removed := previous_tests - all_tests_result.ids:
+                print(f"Removed {len(removed)} obsolete test names")
+            edited_functions.update(_recollect_test_selection(runner))
+            new_tests = set()
+        else:
+            new_tests = all_tests_result.new_tests()
+            if new_tests:
+                print(f"Found {len(new_tests)} new or changed tests, rerunning stats collection")
+                run_stats_collection(runner, tests=new_tests)
 
-        new_tests = all_tests_result.new_tests()
+        _reset_results_for_test_changes(edited_functions, new_tests, selection_changed=selection_changed)
 
-        if new_tests:
-            print(f"Found {len(new_tests)} new or changed tests, rerunning stats collection")
-            run_stats_collection(runner, tests=new_tests)
-
-        _reset_results_for_test_changes(edited_functions, new_tests)
-
-        if new_functions := _new_functions_without_tests():
+        if not selection_changed and (new_functions := _new_functions_without_tests()):
             print(
                 f"Found {len(new_functions)} newly mutated function(s) without known tests, rerunning stats collection"
             )
             run_stats_collection(runner)
-        state().functions_without_stats = set()
 
+    # Publish the new test mapping only after the verdicts it invalidated have been reset.
     _refresh_test_file_baseline(full_run=full_run)
     save_stats()
 

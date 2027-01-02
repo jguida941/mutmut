@@ -11,6 +11,7 @@ from mutmut.__main__ import collect_or_load_stats
 from mutmut.__main__ import compute_test_file_hashes
 from mutmut.configuration import reset_config
 from mutmut.mutation.data import SourceFileMutationData
+from mutmut.runners.harness import CollectTestsFailedException
 from mutmut.runners.harness import ListAllTestsResult
 from mutmut.state import reset_state
 from mutmut.state import state
@@ -57,18 +58,20 @@ def project(tmp_path, monkeypatch):
     data.save()
 
 
-def _incremental_run() -> Mock:
+def _incremental_run(*, selected=frozenset({TEST_FOO, TEST_BAR})) -> Mock:
     """Start a new run with unchanged source, the way `mutmut run` does after mutant generation."""
     reset_state()
     state().current_function_hashes = dict(FUNCTION_HASHES)
     runner = Mock(spec=MutantRunner)
-    runner.list_all_tests.return_value = ListAllTestsResult(ids={TEST_FOO, TEST_BAR})
+    runner.list_all_tests.return_value = ListAllTestsResult(ids=set(selected))
 
     def collect_stats(tests):
-        for test in tests:
+        for test in tests or selected:
             state().duration_by_test[test] = 0.01
-        if TEST_FOO in tests:
-            state().tests_by_mangled_function_name[FOO].add(TEST_FOO)
+            if test == TEST_FOO:
+                state().tests_by_mangled_function_name[FOO].add(test)
+            if test == TEST_BAR:
+                state().tests_by_mangled_function_name[BAR].add(test)
         return 0
 
     runner.collect_stats.side_effect = collect_stats
@@ -259,3 +262,74 @@ def test_new_function_that_only_mutate_excludes_does_not_collect_the_stats():
     state().current_function_hashes = {**FUNCTION_HASHES, NEW: "new-hash"}
 
     assert _new_functions_without_tests() == set()
+
+
+@pytest.mark.usefixtures("project")
+def test_deselection_rechecks_the_whole_suite_and_drops_the_old_killer(monkeypatch):
+    _cached_result_of_bar(confirm_survivors="true", exit_code=KILLED_BY_WHOLE_SUITE_EXIT_CODE)
+    key = f"{FOO}__mutmut_1"
+    data = SourceFileMutationData(path=Path("src/mymod.py"))
+    data.load()
+    data.first_failing_test_by_key[key] = TEST_FOO
+    data.durations_by_key[key] = 0.2
+    data.save()
+
+    # A stopped run must not publish the new selection before clearing the old kill.
+    with monkeypatch.context() as patch:
+        patch.setattr("mutmut.__main__._reset_results_for_test_changes", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            _incremental_run(selected={TEST_BAR})
+
+    _incremental_run(selected={TEST_BAR})
+    data.load()
+    assert data.exit_code_by_key == {key: None, f"{BAR}__mutmut_1": None}
+    assert key not in data.first_failing_test_by_key
+    assert key not in data.durations_by_key
+    reset_state()
+    assert load_stats()
+    assert set(state().duration_by_test) == {TEST_BAR}
+    assert not state().tests_by_mangled_function_name[FOO]
+    assert state().tests_by_mangled_function_name[BAR] == {TEST_BAR}
+
+
+@pytest.mark.usefixtures("project")
+@pytest.mark.parametrize("only_in", ["durations", "mapping"])
+def test_obsolete_test_is_forgotten_only_after_recollection_succeeds(only_in):
+    gone = "tests/test_a.py::test_gone"
+    if only_in == "mapping":
+        state().tests_by_mangled_function_name[FOO].add(gone)
+    else:
+        state().duration_by_test[gone] = 0.2
+    save_stats()
+
+    runner = Mock(spec=MutantRunner)
+    runner.list_all_tests.return_value = ListAllTestsResult(ids={TEST_FOO, TEST_BAR})
+    runner.collect_stats.side_effect = KeyboardInterrupt
+    reset_state()
+    with pytest.raises(KeyboardInterrupt):
+        collect_or_load_stats(runner)
+
+    reset_state()
+    assert load_stats()
+    assert gone in state().tests_by_mangled_function_name[FOO] | state().duration_by_test.keys()
+    _incremental_run()
+    reset_state()
+    assert load_stats()
+    assert state().tests_by_mangled_function_name[FOO] == {TEST_FOO}
+    assert set(state().duration_by_test) == {TEST_FOO, TEST_BAR}
+
+
+@pytest.mark.usefixtures("project")
+def test_failed_listing_keeps_the_previous_selection_for_retry(monkeypatch):
+    _cached_result_of_bar(confirm_survivors="true", exit_code=KILLED_BY_WHOLE_SUITE_EXIT_CODE)
+    # The source edit causes mutmut to forget test_foo so it can collect its stats again.
+    monkeypatch.setitem(FUNCTION_HASHES, FOO, "new-foo-hash")
+    reset_state()
+    state().current_function_hashes = dict(FUNCTION_HASHES)
+    runner = Mock(spec=MutantRunner)
+    runner.list_all_tests.side_effect = CollectTestsFailedException
+    with pytest.raises(SystemExit):
+        collect_or_load_stats(runner)
+
+    _incremental_run(selected={TEST_BAR})
+    assert _results()[f"{BAR}__mutmut_1"] is None

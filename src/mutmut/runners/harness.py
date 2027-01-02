@@ -6,9 +6,7 @@ import importlib
 import json
 import os
 from abc import ABC
-from collections import defaultdict
 from collections.abc import Iterable
-from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
@@ -19,14 +17,12 @@ from mutmut.configuration import get_mutants_dir
 from mutmut.fork_stats import merge_fork_hits
 from mutmut.reachability import credit_line_hits
 from mutmut.reachability import discard_line_hits
-from mutmut.reachability import forget_line_data_of_tests
 from mutmut.reachability import merge_line_data
 from mutmut.reachability import start_line_recorder
 from mutmut.reachability import stop_line_recorder
 from mutmut.state import state
 from mutmut.stats import PYTEST_EXIT_INTERNAL_ERROR
 from mutmut.stats import parse_line_ranges
-from mutmut.stats import save_stats
 from mutmut.utils.file_utils import change_cwd
 from mutmut.utils.format_utils import strip_prefix
 
@@ -99,21 +95,6 @@ class ListAllTestsResult:
     def __init__(self, *, ids: set[str]) -> None:
         assert isinstance(ids, set)
         self.ids = ids
-
-    def clear_out_obsolete_test_names(self) -> None:
-        known = collected_test_names().union(*state().tests_by_mangled_function_name.values())
-        obsolete = known - self.ids
-        if not obsolete:
-            return
-        state().tests_by_mangled_function_name = defaultdict(
-            set,
-            **{k: test_names - obsolete for k, test_names in state().tests_by_mangled_function_name.items()},
-        )
-        for test_name in obsolete:
-            state().duration_by_test.pop(test_name, None)
-        forget_line_data_of_tests(obsolete)
-        print(f"Removed {len(obsolete)} obsolete test names")
-        save_stats()
 
     def new_tests(self) -> set[str]:
         return self.ids - collected_test_names()
@@ -429,14 +410,11 @@ class PytestRunner(TestRunner):
 
         class TestsCollector:
             def __init__(self) -> None:
-                self.collected_nodeids: set[str] = set()
-                self.deselected_nodeids: set[str] = set()
+                self.ids: set[str] = set()
 
-            def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
-                self.collected_nodeids |= {item.nodeid for item in items}
-
-            def pytest_deselected(self, items: Sequence[pytest.Item]) -> None:
-                self.deselected_nodeids |= {item.nodeid for item in items}
+            def pytest_collection_finish(self, session: pytest.Session) -> None:
+                # Plugins can still change the selection during pytest_collection_modifyitems.
+                self.ids = {item.nodeid for item in session.items}
 
         collector = TestsCollector()
         hypothesis_check = HypothesisCheck()
@@ -449,8 +427,7 @@ class PytestRunner(TestRunner):
             if exit_code != 0:
                 raise CollectTestsFailedException()
 
-        selected_nodeids = collector.collected_nodeids - collector.deselected_nodeids
-        return ListAllTestsResult(ids=selected_nodeids)
+        return ListAllTestsResult(ids=collector.ids)
 
 
 class HammettRunner(TestRunner):
