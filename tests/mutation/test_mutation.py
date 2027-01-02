@@ -3264,22 +3264,28 @@ def test_use_git_change_detection_false_falls_back_to_curated(tmp_path, monkeypa
 
 @requires_git
 def test_default_exclude_drops_noisy_files(tmp_path, monkeypatch):
-    """Docs / markdown changes are dropped by the default exclude list."""
+    """Changes of docs, markdown and the baseline file are dropped by the default exclude list."""
     reset_state()
     monkeypatch.chdir(tmp_path)
     _init_repo(tmp_path)
     (tmp_path / "README.md").write_text("hi")
+    (tmp_path / "mutmut-baseline.json").write_text("{}")
+    (tmp_path / "project").mkdir()
+    (tmp_path / "project" / "mutmut-baseline.json").write_text("{}")
     (tmp_path / "config.yaml").write_text("a: 1")
     _commit_all(tmp_path)
     state().old_git_commit = git_head()
     monkeypatch.setattr(mutmut.__main__, "config", lambda: _config_for_invalidation())
 
     (tmp_path / "README.md").write_text("changed")
+    (tmp_path / "mutmut-baseline.json").write_text('{"calc.x_f": []}')
+    (tmp_path / "project" / "mutmut-baseline.json").write_text('{"calc.x_f": []}')
     (tmp_path / "config.yaml").write_text("a: 2")
 
     changed = _changed_dependency_files()
     assert "config.yaml" in changed
     assert "README.md" not in changed
+    assert not [path for path in changed if path.endswith("mutmut-baseline.json")]
     reset_state()
 
 

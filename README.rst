@@ -170,6 +170,38 @@ covers the mutants of the run: all of them, or the ones you name, like
 a run with nothing left to test gives the same code as the run before.
 
 
+Baseline of known survivors
+---------------------------
+
+Some mutants survive for good, e.g. because they behave like the original code.
+To see only the new ones, save the survivors in a file and commit it:
+
+.. code-block:: console
+
+    mutmut run --baseline mutmut-baseline.json --update-baseline
+
+After that, this lists only the survivors that are not in the file, and
+`--exit-code` ignores the ones that are:
+
+.. code-block:: console
+
+    mutmut run --baseline mutmut-baseline.json --exit-code
+
+Mutants that are not reached by any test count as survivors here, as they do
+for the exit code. Timeouts and the other results still count in the exit code
+as well. The file holds the function and the changed lines of each survivor,
+not its name, so an edit elsewhere in the function doesn't make it new again.
+
+mutmut can't tell equal lines of one function apart: if a known survivor is
+gone, a new one on an equal line counts as known. When you have killed some of
+them, run with `--update-baseline` again, so that they count as new if they
+come back.
+
+mutmut treats a changed non-Python file as a change that may affect your tests,
+except if its name ends in `mutmut-baseline.json`. If you name the file
+differently, add it to `cache_invalidation_exclude`.
+
+
 Configuration
 -------------
 

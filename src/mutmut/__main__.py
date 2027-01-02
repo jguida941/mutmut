@@ -14,6 +14,7 @@ import subprocess
 import sys
 import unicodedata
 import warnings
+from collections import Counter
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -41,6 +42,12 @@ from typing import Any
 import click
 import libcst as cst
 
+from mutmut.baseline import FunctionChange
+from mutmut.baseline import find_new_survivors
+from mutmut.baseline import load_baseline
+from mutmut.baseline import prepare_baseline_update
+from mutmut.baseline import read_function_changes
+from mutmut.baseline import save_baseline
 from mutmut.code_coverage import gather_coverage
 from mutmut.code_coverage import get_covered_lines_for_file
 from mutmut.code_coverage import get_excluded_lines_for_file
@@ -695,6 +702,7 @@ _DEFAULT_INVALIDATION_EXCLUDE = (
     ".gitattributes",
     ".editorconfig",
     ".pre-commit-config.yaml",
+    "*mutmut-baseline.json",
     "docs/*",
     "doc/*",
 )
@@ -1653,10 +1661,28 @@ elif "mutmut.__main__" not in sys.modules:
     "8 if one is suspicious, 16 if one segfaulted, 32 if one made pytest itself fail, OR-ed together. "
     "1 means mutmut failed or was stopped.",
 )
+@click.option(
+    "--baseline",
+    # click would exit with 2 for a file that it can't read, which is "a mutant survived" for --exit-code
+    type=click.Path(readable=False, path_type=Path),
+    help="List the mutants that survived or have no tests, except the ones in this file. --exit-code ignores those.",
+)
+@click.option(
+    "--update-baseline", is_flag=True, default=False, help="Write the survivors of this run to the --baseline file."
+)
 @click.argument("mutant_names", required=False, nargs=-1)
-def run(mutant_names: tuple[str, ...] | list[str], *, max_children: int | None, exit_code: bool) -> None:
+def run(
+    mutant_names: tuple[str, ...] | list[str],
+    *,
+    max_children: int | None,
+    exit_code: bool,
+    baseline: Path | None,
+    update_baseline: bool,
+) -> None:
     assert isinstance(mutant_names, (tuple, list)), mutant_names
-    code = _run(mutant_names, max_children)
+    if update_baseline and (baseline is None or mutant_names):
+        raise click.ClickException("--update-baseline needs a --baseline file and a run of all mutants")
+    code = _run(mutant_names, max_children, baseline, update_baseline)
     if exit_code:
         sys.exit(code)
 
@@ -1829,8 +1855,20 @@ def _type_check_and_collect_stats(max_children: int) -> tuple[MutantRunner, dict
 
 
 # separate function, so we can call it directly from the tests
-def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) -> int:
+def _run(
+    mutant_names: tuple[str, ...] | list[str],
+    max_children: int | None,
+    baseline: Path | None = None,
+    update_baseline: bool = False,
+) -> int:
     """Run mutation testing, and return the exit code of ``mutmut run --exit-code``."""
+    # Before the run, so a broken file does not cost a whole run
+    known_survivors: Counter[FunctionChange] = Counter()
+    if baseline is not None and update_baseline:
+        prepare_baseline_update(baseline)
+    elif baseline is not None:
+        known_survivors = load_baseline(baseline)
+
     # TODO: run no-ops once in a while to detect if we get false negatives
     # TODO: we should be able to get information on which tests killed mutants, which means we can get a list of tests and how many mutants each test kills. Those that kill zero mutants are redundant!
     if max_children is None:
@@ -2040,6 +2078,33 @@ def _run(mutant_names: tuple[str, ...] | list[str], max_children: int | None) ->
             print(emoji_by_status.get(status_by_exit_code[exit_code], "?"), mutant_name)
 
         print()
+
+    if update_baseline and interrupted:
+        print(f"{baseline} was not updated, because the run was stopped")
+    elif baseline is not None:
+        # Of all mutants and in the order of the file, not only of the named ones: when several mutants of a function
+        # have the same change and one is known, every run must call the same one known.
+        survivors = read_function_changes(
+            (m.path, mutant_name)
+            for m in source_file_mutation_data_by_path.values()
+            for mutant_name, exit_code in m.exit_code_by_key.items()
+            if status_by_exit_code[exit_code] in ("survived", "no tests")
+        )
+        new_survivors: list[str] = []
+        if update_baseline:
+            save_baseline(baseline, survivors.values())
+            print(f"Saved {len(survivors)} survivor(s) to {baseline}")
+        else:
+            new_survivors = [
+                mutant_name
+                for mutant_name in find_new_survivors(survivors, known_survivors)
+                if mutant_name in exit_code_by_key
+            ]
+            print(f"{len(new_survivors)} new survivor(s)")
+            for mutant_name in new_survivors:
+                print(f"    {mutant_name}: {status_by_exit_code[exit_code_by_key[mutant_name]]}")
+        for mutant_name in survivors.keys() - set(new_survivors):
+            exit_code_by_key.pop(mutant_name, None)
 
     return run_exit_code(exit_code_by_key.values(), interrupted=interrupted)
 
