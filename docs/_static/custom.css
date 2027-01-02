@@ -1,0 +1,8 @@
+/* Wrap long inline code instead of widening the page on phones */
+code.literal {
+    overflow-wrap: anywhere;
+}
+
+code.literal .pre {
+    white-space: normal;
+}
